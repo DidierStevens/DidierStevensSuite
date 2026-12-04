@@ -4,8 +4,8 @@ from __future__ import print_function
 
 __description__ = 'Tool to search for compressed data'
 __author__ = 'Didier Stevens'
-__version__ = '0.0.7'
-__date__ = '2026/05/12'
+__version__ = '0.0.9'
+__date__ = '2026/11/05'
 
 """
 Source code put in the public domain by Didier Stevens, no Copyright
@@ -22,6 +22,8 @@ History:
   2025/06/08: 0.0.5 added option -u
   2026/03/07: 0.0.6 update for yara.StringMatch
   2026/05/12: 0.0.7 fixed JSON for vba
+  2026/09/15: 0.0.8 added option -S  
+  2026/11/05: 0.0.9 changed predefined yara rules; added predefined yara rule ole
 
 Todo:
   Document flag arguments in man page
@@ -84,10 +86,26 @@ A value different from 0 means:
 If decompression attempt succeeds, move on to the first byte after the compressed data provided that the compressed data is at least as large as the value provided with option -D.
 Otherwise, move on to the next byte.
 
+Option -S (--scan) takes an integer (default), which is de maximum size of the decompression buffer. 0 means no limit.
+
 Option -j (--jsonoutput) produces JSON data containing all decompressed parts.
 
 Decompressed data can be selected (-s) and dumped (-a, -A, -x, -X, -b, -B, -d).
 
+This tool supports YARA rules. Installation of the YARA Python module is not mandatory if you don't use YARA rules.
+You provide the YARA rules with option -y. You can provide one file with YARA rules, an at-file (@file containing the filenames of the YARA files) or a directory. In case of a directory, all files inside the directory are read as YARA files.
+Or you can provide the YARA rule with the option value if it starts with # (literal), #s# (string), #q# (quote), #h# (hexadecimal), #b# (base64) or #p# (predefined rules). Example: -y "#rule demo {strings: $a=\"demo\" condition: $a}"
+Using #s#demo will instruct the tool to generate a rule to search for string demo (rule string {strings: $a = "demo" ascii wide nocase condition: $a) and use that rule.
+Using #p#vba will instruct the tool to use the predefined yara rules for vba.
+The following rule sets have been predefined:
+
+'''
+
+    for key, value in dYaraPredefinedRules.items():
+        manual += f'Rule set "{key}"\n{value}\n\n'
+
+    manual += '''
+All decompressed data is scanned with the provided YARA rules, you can not use option -s to select an individual item.
 
 
 
@@ -132,7 +150,7 @@ A single @ character as filename is a here file read from stdin.
 
 Wildcards are supported too. The classic *, ? and [] wildcard characters are supported. For example, use the following command to process all .exe and .dll files in the Windows directory:
 
-tool.py C:\Windows\*.exe C:\Windows\*.dll
+tool.py C:\\Windows\\*.exe C:\\Windows\\*.dll
 
 To prevent the tool from processing file arguments with wildcard characters or special initial characters (@ and #) differently, but to process them as normal files, use option --literalfilenames.
 
@@ -1822,7 +1840,35 @@ class cWriteProcessedFile():
                 fOut.write(data)
         return newfilename
 
+dYaraPredefinedRules = {
+        'vba': """
+rule attribute_vb_name {
+    strings:
+        $a = "Attribute VB_Name = "
+    condition:
+        $a
+}
+
+rule dir {
+    strings:
+        $a = { 01 00 04 }
+    condition:
+        $a at 0
+}
+            """,
+        'ole': """
+rule ole {
+    strings:
+        $a = { D0 CF 11 E0 A1 B1 1A E1 }
+    condition:
+        $a at 0
+}
+            """
+}
+
 def YARACompile(ruledata):
+    global dYaraPredefinedRules
+
     if ruledata.startswith('#'):
         if ruledata.startswith('#h#'):
             rule = binascii.a2b_hex(ruledata[3:]).decode('latin')
@@ -1837,21 +1883,10 @@ def YARACompile(ruledata):
         elif ruledata.startswith('#r#'):
             rule = 'rule regex {strings: $a = /%s/ ascii wide nocase condition: $a}' % ruledata[3:]
         elif ruledata.startswith('#p#'):
-            rule = """
-rule attribute_vb_name {
-    strings:
-        $a = "Attribute VB_Name = "
-    condition:
-        $a
-}
-
-rule dir {
-    strings:
-        $a = { 01 00 04 }
-    condition:
-        $a at 0
-}
-            """
+            if not ruledata[3:] in dYaraPredefinedRules:
+                raise Exception(f'{ruledata[3:]} is not the name of a predefined rule. Valid names are: {','.join(dYaraPredefinedRules.keys())}')
+            else:
+                rule = dYaraPredefinedRules[ruledata[3:]]
         else:
             rule = ruledata[1:]
         return yara.compile(source=rule, externals={'streamname': '', 'VBA': False}), rule
@@ -1883,7 +1918,7 @@ class cMyJSONOutput():
     def GetJSON(self):
         return json.dumps({'version': 2, 'id': 'didierstevens.com', 'type': 'content', 'fields': ['id', 'name', 'content'], 'items': self.items})
 
-def ZlibRawDecompress(data):
+def ZlibRawDecompressOriginal(data):
     try:
         result = zlib.decompress(data, -8, 1000000)
         recompressLengthStart = len(zlib.compress(result))
@@ -1902,6 +1937,22 @@ def ZlibRawDecompress(data):
     except:
         return None, None, None
 
+import zlib
+
+def ZlibRawDecompress(data, buffersize):
+    try:
+        # -8 specifies raw DEFLATE format
+        dobj = zlib.decompressobj(-8)
+        result = dobj.decompress(data, buffersize)
+        
+        # unused_data holds any bytes left over after the compressed stream ended
+        remaining_data = dobj.unused_data
+        consumed_bytes = len(data) - len(remaining_data)
+        
+        return result, consumed_bytes, remaining_data
+    except Exception:
+        return None, None, None
+        
 def ExtraInfoHEADASCII(data):
     if data == None:
         return ''
@@ -2057,6 +2108,31 @@ def FindAllPotentialVBA(data, rules, options, oMyJSONOutput, oOutput):
         except:
             raise
 
+def Decompress_longest_valid(buffer, options):
+    """
+    Finds the largest scan parameter between options.scan and len(buffer)
+    that yields a valid (non-None) decompressed output.
+    """
+    low = options.scan
+    high = len(buffer)
+    
+    best_result = (None, None, None)
+
+    while low <= high:
+        mid = (low + high) // 2
+        decomp, len_comp, rem = ZlibRawDecompress(buffer, mid)
+        
+        if decomp is not None:
+            # Valid output found; record result and check higher values
+            best_result = (decomp, len_comp, rem)
+            low = mid + 1
+        else:
+            # Failed; search lower values
+            high = mid - 1
+            
+    decompressed, lenCompressed, remainder = best_result
+    return decompressed, lenCompressed, remainder
+    
 def ProcessBinaryFile(filename, content, cutexpression, flag, rules, oOutput, oLogfile, options, oParserFlag):
     if content == None:
         try:
@@ -2088,13 +2164,18 @@ def ProcessBinaryFile(filename, content, cutexpression, flag, rules, oOutput, oL
             counter = 0
             hashes = set()
             while len(buffer) > 0:
-                decompressed, lenCompressed, remainder = ZlibRawDecompress(buffer)
+                if options.scan != 0:
+                    decompressed, lenCompressed, remainder = Decompress_longest_valid(buffer, options)
+                else:
+                    decompressed, lenCompressed, remainder = ZlibRawDecompress(buffer, 1000000)
                 if decompressed == None or len(decompressed) < options.minsize:
                     buffer = buffer[1:]
                 else:
                     sha256 = hashlib.sha256(decompressed).hexdigest()
                     if options.unique and sha256 in hashes:
-                        if options.deep == 0 or lenCompressed >= options.deep:
+                        if options.scan != 0:
+                            buffer = buffer[1:]
+                        elif options.deep == 0 or lenCompressed >= options.deep:
                             buffer = remainder
                         else:
                             buffer = buffer[1:]
@@ -2115,6 +2196,7 @@ def ProcessBinaryFile(filename, content, cutexpression, flag, rules, oOutput, oL
                                         print('               %06x %02x %s:' % (oStringMatchInstance.offset, oStringMatchInstance.xor_key, oStringMatch.identifier))
                                         print('                %s' % binascii.hexlify(oStringMatchInstance.plaintext()).decode())
                                         print('                %s' % repr(oStringMatchInstance.plaintext()))
+                                
                     elif options.select == '':
                         if len(decompressed) == 0:
                            ratio = '    '
@@ -2123,7 +2205,9 @@ def ProcessBinaryFile(filename, content, cutexpression, flag, rules, oOutput, oL
                         oOutput.Line('%4d: 0x%08x %8d %8d %s %-16s %s' % (counter, len(data) - len(buffer), lenCompressed, len(decompressed), ratio, binascii.b2a_hex(decompressed[:8]).decode('latin'), ExtraInfoHEADASCII(decompressed[:8])))
                     elif options.select == 'a' or int(options.select) == counter:
                         DoDump(decompressed, options, oOutput)
-                    if options.deep == 0 or lenCompressed >= options.deep:
+                    if options.scan != 0:
+                        buffer = buffer[1:]
+                    elif options.deep == 0 or lenCompressed >= options.deep:
                         buffer = remainder
                     else:
                         buffer = buffer[1:]
@@ -2205,6 +2289,7 @@ https://DidierStevens.com'''
     oParser.add_option('-n', '--minsize', type=int, default=0, help='Minimum size of decompressed data (default 0)')
     oParser.add_option('-u', '--unique', action='store_true', default=False, help='removed duplicates (decompressed data)')
     oParser.add_option('-D', '--deep', type=int, default=0, help='Deep scan (default 0)')
+    oParser.add_option('-S', '--scan', type=int, default=0, help='Scan buffer size (default 0)')
     oParser.add_option('-j', '--jsonoutput', action='store_true', default=False, help='produce json output')
     oParser.add_option('-V', '--verbose', action='store_true', default=False, help='verbose output with decoder errors and YARA rules')
     oParser.add_option('-y', '--yara', help="YARA rule-file, @file, directory or #rule to check streams (YARA search doesn't work with -s option)")
